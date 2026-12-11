@@ -423,10 +423,12 @@
           <!-- Scene Title -->
           <h2 id="sceneTitle" class="text-center text-2xl sm:text-3xl font-normal text-[#D68631] tracking-wide mb-4"></h2>
 
-          <!-- Reference Image Mini Preview (if attached to fragment) -->
-          <div id="fragRefPreviewWrap" class="hidden mb-3 mx-auto max-w-xs rounded-xl overflow-hidden border border-[#D68631]/45 bg-[#0B2839]/70">
-            <img id="fragRefPreviewImg" class="w-full max-h-36 object-cover" alt="Референс кадра" />
+          <!-- Automatic Window Frame Preview (16:9 from frames/<CODE>.jpg|.png|.webp or manual ref) -->
+          <div id="fragRefPreviewWrap" class="hidden mb-4 mx-auto max-w-xl w-full rounded-xl overflow-hidden border border-[#D68631]/45 bg-[#071A26]/85 shadow-lg relative group">
+            <img id="fragRefPreviewImg" class="w-full aspect-video object-cover block cursor-zoom-in" alt="Кадр сцены" title="Кликните, чтобы открыть кадр крупнее" />
+            <div id="fragRefSourceTag" class="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-[#071A26]/80 border border-[#3D717E]/45 text-[10px] font-mono text-[#CBE0E6] backdrop-blur-sm"></div>
           </div>
+          <div id="fragFrameMissingHint" class="hidden mb-3 mx-auto max-w-xl w-full rounded-lg border border-dashed border-[#3D717E]/35 bg-[#071A26]/35 px-3 py-1.5 text-center text-[11px] text-[#8AA7B2] cursor-pointer hover:border-[#D68631]/60 hover:text-[#FCE1BE] transition" title="Кликните, чтобы скопировать имя файла"></div>
 
           <!-- Dialogue Text Area -->
           <div id="dialogueBody" class="text-center text-[0.97rem] sm:text-[1.02rem] leading-relaxed text-[#EBF2F5] max-w-xl mx-auto mb-2 whitespace-pre-line"></div>
@@ -8806,6 +8808,94 @@
     }
 
     // Render Play View
+    const frameResolveCache = new Map();
+    let frameLoadSeq = 0;
+
+    function probeImageUrl(url) {
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => resolve(url);
+        img.onerror = () => resolve(null);
+        img.src = url;
+      });
+    }
+
+    async function resolveFrameFromFolder(winId, fragId) {
+      const cacheKey = `${winId || ""}|${fragId}`;
+      if (frameResolveCache.has(cacheKey)) return frameResolveCache.get(cacheKey);
+      const exts = ["jpg", "png", "webp", "jpeg"];
+      const candidates = [];
+      if (winId) {
+        for (const ext of exts) candidates.push({ url: `frames/${winId}.${ext}`, label: `frames/${winId}.${ext}` });
+      }
+      if (fragId && fragId !== winId) {
+        for (const ext of exts) candidates.push({ url: `frames/${fragId}.${ext}`, label: `frames/${fragId}.${ext} (общий)` });
+      }
+      for (const c of candidates) {
+        const found = await probeImageUrl(c.url);
+        if (found) {
+          frameResolveCache.set(cacheKey, c);
+          return c;
+        }
+      }
+      frameResolveCache.set(cacheKey, null);
+      return null;
+    }
+
+    function openFrameLightbox(src, caption) {
+      const lb = document.getElementById("frameLightbox");
+      const lbImg = document.getElementById("frameLightboxImg");
+      const lbCap = document.getElementById("frameLightboxCaption");
+      if (!lb || !lbImg) return;
+      lbImg.src = src;
+      lbCap.textContent = caption || "";
+      lb.classList.remove("hidden");
+      lb.onclick = () => lb.classList.add("hidden");
+    }
+
+    function loadWindowFrame(frag, curWin) {
+      const refWrap = document.getElementById("fragRefPreviewWrap");
+      const refImg = document.getElementById("fragRefPreviewImg");
+      const refTag = document.getElementById("fragRefSourceTag");
+      const missingHint = document.getElementById("fragFrameMissingHint");
+      const activeCode = curWin ? curWin.id : frag.id;
+      const reqId = ++frameLoadSeq;
+
+      // Priority 1: Manual uploaded reference image on fragment
+      if (frag.refImage) {
+        refWrap.classList.remove("hidden");
+        missingHint.classList.add("hidden");
+        refImg.src = frag.refImage;
+        refTag.textContent = `${activeCode} · ручной референс`;
+        refImg.onclick = () => openFrameLightbox(frag.refImage, `${activeCode} · ручной референс`);
+        return;
+      }
+
+      // Priority 2: Auto-load from frames/<WINDOW_CODE>.(jpg|png|webp|jpeg)
+      refWrap.classList.add("hidden");
+      missingHint.classList.add("hidden");
+
+      resolveFrameFromFolder(curWin ? curWin.id : null, frag.id).then((hit) => {
+        if (reqId !== frameLoadSeq) return;
+        if (hit) {
+          refImg.src = hit.url;
+          refTag.textContent = hit.label;
+          refImg.onclick = () => openFrameLightbox(hit.url, hit.label);
+          refWrap.classList.remove("hidden");
+          missingHint.classList.add("hidden");
+        } else {
+          refWrap.classList.add("hidden");
+          missingHint.innerHTML = `Кадр для этого окна ещё не добавлен · имя файла: <span class="font-mono text-[#D68631]">frames/${escapeHtml(activeCode)}.jpg</span> <span class="opacity-70">(или .png / .webp — клик копирует имя)</span>`;
+          missingHint.onclick = () => {
+            navigator.clipboard?.writeText(`${activeCode}.jpg`).then(() => {
+              showToast(`Скопировано: ${activeCode}.jpg`);
+            }).catch(() => {});
+          };
+          missingHint.classList.remove("hidden");
+        }
+      });
+    }
+
     function renderPlayView() {
       const frag = story.fragments[state.currentFragId];
       if (!frag) return;
@@ -8816,17 +8906,26 @@
       document.getElementById("btnToggleInspector").classList.toggle("active", state.inspectorOpen);
       document.getElementById("inspectorPanel").classList.toggle("hidden", !state.inspectorOpen);
 
-      document.getElementById("fragCodeBadge").textContent = frag.id;
+      const { list: activeWins, isRepeat } = getActiveWindows(frag);
+      if (state.currentWinIdx >= activeWins.length) state.currentWinIdx = Math.max(0, activeWins.length - 1);
+      const curWin = activeWins[state.currentWinIdx] || null;
+      const activeFrameCode = curWin ? curWin.id : frag.id;
+
+      const codeBadgeEl = document.getElementById("fragCodeBadge");
+      codeBadgeEl.textContent = activeFrameCode;
+      codeBadgeEl.title = `Кликните, чтобы скопировать имя файла: ${activeFrameCode}.jpg`;
+      codeBadgeEl.classList.add("cursor-pointer", "hover:bg-[#D68631]/20", "transition");
+      codeBadgeEl.onclick = () => {
+        navigator.clipboard?.writeText(`${activeFrameCode}.jpg`).then(() => {
+          showToast(`Скопировано имя файла: ${activeFrameCode}.jpg`);
+        }).catch(() => {});
+      };
       document.getElementById("fragStepBadge").textContent = `${frag.section} · Шаг ${frag.step}`;
 
       const ob = getOutcomeBadge(frag);
       const tb = document.getElementById("fragTypeBadge");
       tb.textContent = ob.text;
       tb.className = `px-2 py-0.5 rounded text-[11px] ${ob.cls}`;
-
-      const { list: activeWins, isRepeat } = getActiveWindows(frag);
-      if (state.currentWinIdx >= activeWins.length) state.currentWinIdx = Math.max(0, activeWins.length - 1);
-      const curWin = activeWins[state.currentWinIdx] || null;
 
       document.getElementById("fragRepeatBadge").classList.toggle("hidden", !isRepeat);
       document.getElementById("btnToggleEditBtns").classList.toggle("active", state.editButtonsMode);
@@ -8945,13 +9044,7 @@
       document.getElementById("fragModifiedBadge").classList.toggle("hidden", !isMod);
       document.getElementById("btnToggleDiff").classList.toggle("text-[#D68631]", state.showDiff);
 
-      const refWrap = document.getElementById("fragRefPreviewWrap");
-      if (frag.refImage) {
-        refWrap.classList.remove("hidden");
-        document.getElementById("fragRefPreviewImg").src = frag.refImage;
-      } else {
-        refWrap.classList.add("hidden");
-      }
+      loadWindowFrame(frag, curWin);
 
       updateReadingMeter(curWin ? curWin.text : "");
 
@@ -10835,5 +10928,13 @@
       initSnowCanvas();
     };
   </script>
+
+  <!-- Frame Lightbox Modal -->
+  <div id="frameLightbox" class="hidden fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4 cursor-zoom-out">
+    <div class="relative max-w-5xl w-full flex flex-col items-center gap-2">
+      <img id="frameLightboxImg" class="max-h-[85vh] w-auto max-w-full rounded-xl border border-[#D68631]/50 shadow-2xl object-contain" alt="Кадр крупно" />
+      <div id="frameLightboxCaption" class="text-xs font-mono text-[#FCE1BE] bg-[#0B2839]/90 px-3 py-1 rounded-full border border-[#3D717E]/40"></div>
+    </div>
+  </div>
 </body>
 </html>
